@@ -5,7 +5,7 @@ from pathlib import Path
 st.set_page_config(page_title='Zippto Night Owl',layout='wide')
 st.title('Zippto Night Owl | Night delivery economics')
 D=Path(__file__).parent/'data'
-df=pd.read_csv(D/'since_launch_orders.csv',parse_dates=['ts_ist'])
+df=pd.read_csv(D/'since_launch_orders.csv.gz',parse_dates=['ts_ist'],compression='gzip')
 exp=pd.read_csv(D/'experiment_assignment.csv')
 df=df.merge(exp[['customer_id','experiment_group']],on='customer_id',how='left')
 df['hour_band']=df['night'].map({True:'Night (00:00–03:59)',False:'Day'})
