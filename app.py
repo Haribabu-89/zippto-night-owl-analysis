@@ -1,73 +1,204 @@
-import streamlit as st
+from pathlib import Path
+
 import pandas as pd
 import plotly.express as px
-from pathlib import Path
-st.set_page_config(page_title='Zippto Night Owl',layout='wide')
-st.title('Zippto Night Owl | Night delivery economics')
-D=Path(__file__).parent/'data'
-df=pd.read_csv(D/'since_launch_orders.csv.gz',parse_dates=['ts_ist'],compression='gzip')
-exp=pd.read_csv(D/'experiment_assignment.csv')
-df=df.merge(exp[['customer_id','experiment_group']],on='customer_id',how='left')
-df['hour_band']=df['night'].map({True:'Night (00:00–03:59)',False:'Day'})
-df['week']=df['week'].astype(int)
-# Costs / fixed cost are sourced from the provided files and applied in analysis exports.
-cm=pd.read_csv(D/'city_hourband_margin.csv')
-city_opts=['All']+sorted(df.city_clean.dropna().unique().tolist())
-city=st.sidebar.selectbox('City',city_opts)
-band=st.sidebar.multiselect('Hour band',df.hour_band.unique().tolist(),default=df.hour_band.unique().tolist())
-weeks=sorted(df.week.unique().tolist()); selected=st.sidebar.slider('Week range',min_value=min(weeks),max_value=max(weeks),value=(min(weeks),max(weeks)))
-groups=['All']+sorted(df.experiment_group.dropna().unique().tolist()); group=st.sidebar.selectbox('Experiment group',groups)
-x=df[df.hour_band.isin(band)&df.week.between(*selected)].copy()
-if city!='All': x=x[x.city_clean==city]
-if group!='All': x=x[x.experiment_group==group]
-# For filtered views, show variable contribution; full night fixed cost is shown in the city/hourband margin table.
-x['net_revenue']=.22*(x.gmv-x.discount)+x.delivery_fee
-rider=pd.read_csv(D/'cost_rider_by_hour.csv') if (D/'cost_rider_by_hour.csv').exists() else None
-if rider is not None: x=x.merge(rider,on='hour',how='left'); x['variable_cm']=x.net_revenue-x.rider_cost_per_order-7
-else: x['variable_cm']=x.net_revenue-7
-night_fixed_cm=cm.copy()
-if city!='All': night_fixed_cm=night_fixed_cm[night_fixed_cm.city==city]
-night_fixed_cm=night_fixed_cm[night_fixed_cm.hour_band.str.startswith('Night')]
-# Fully loaded night-store cost is charged only when all experiment groups are shown.
-fixed_cost=0
-if any(v.startswith('Night') for v in band) and group=='All' and len(x):
-    store_df=pd.read_csv(D/'stores.csv')
-    enabled=store_df[store_df.night_enabled.astype(bool)]
-    if city!='All': enabled=enabled[enabled.city==city]
-    selected_nights=(selected[1]-selected[0]+1)*7
-    fixed_cost=len(enabled)*selected_nights*2300
-cm_per_order=(x.variable_cm.sum()-fixed_cost)/len(x) if len(x) else 0
-cm_label='Fully loaded CM/order' if group=='All' else 'Variable CM/order'
-# Headline metrics
-night_x=x[x.night.astype(bool)]
-repeat_counts=night_x.groupby('customer_id').size()
-repeat_rate=100*(repeat_counts.ge(2).mean()) if len(repeat_counts) else 0
-c1,c2,c3,c4,c5,c6=st.columns(6)
-c1.metric('Orders',f'{len(x):,}')
-c2.metric('GMV',f'INR {x.gmv.sum():,.0f}')
-c3.metric('AOV',f'INR {x.gmv.mean():,.2f}' if len(x) else '—')
-c4.metric(cm_label,f'INR {cm_per_order:,.2f}' if len(x) else '—')
-c5.metric('On-time',f'{100*(x.delivered_minutes<=x.promised_minutes).mean():.1f}%' if len(x) else '—')
-c6.metric('Night repeat rate',f'{repeat_rate:.1f}%')
-st.caption('Night fixed store cost is a period-level cost. Use the Unit economics table below for fully loaded night CM, including zero-order store-nights.')
-left,right=st.columns(2)
+import streamlit as st
+
+st.set_page_config(page_title="Zippto Night Owl", layout="wide")
+st.title("Zippto Night Owl | Night delivery economics")
+
+DATA_DIR = Path(__file__).parent / "data"
+
+
+def read_csv_required(filename, **kwargs):
+    path = DATA_DIR / filename
+    if not path.exists():
+        available = sorted(p.name for p in DATA_DIR.glob("*"))
+        st.error(f"Required file is missing: data/{filename}")
+        st.write("Files currently found in the data folder:", available)
+        st.stop()
+    return pd.read_csv(path, **kwargs)
+
+
+# Support either compressed upload or the original CSV filename.
+orders_gz = DATA_DIR / "since_launch_orders.csv.gz"
+orders_csv = DATA_DIR / "since_launch_orders.csv"
+if orders_gz.exists():
+    df = pd.read_csv(orders_gz, compression="gzip", parse_dates=["ts_ist"])
+elif orders_csv.exists():
+    df = pd.read_csv(orders_csv, parse_dates=["ts_ist"])
+else:
+    st.error("Missing data/since_launch_orders.csv.gz (or since_launch_orders.csv).")
+    st.write("Upload the cleaned order file into the repository's data/ folder.")
+    st.stop()
+
+exp = read_csv_required("experiment_assignment.csv")
+cm = read_csv_required("city_hourband_margin.csv")
+weekly_exp = read_csv_required("weekly_experiment.csv")
+experiment_summary = read_csv_required("experiment_summary.csv")
+
+# Normalize types and join experiment assignment.
+df["night"] = df["night"].astype(str).str.lower().isin(["true", "1", "yes"])
+df["week"] = pd.to_numeric(df["week"], errors="coerce").fillna(0).astype(int)
+df["hour"] = pd.to_numeric(df["hour"], errors="coerce")
+df["ts_ist"] = pd.to_datetime(df["ts_ist"], errors="coerce")
+df = df.merge(
+    exp[["customer_id", "experiment_group"]].drop_duplicates("customer_id"),
+    on="customer_id",
+    how="left",
+)
+df["hour_band"] = df["night"].map(
+    {True: "Night (00:00–03:59)", False: "Day"}
+)
+
+# Sidebar filters.
+st.sidebar.header("Dashboard filters")
+city_options = ["All"] + sorted(df["city_clean"].dropna().astype(str).unique().tolist())
+city = st.sidebar.selectbox("City", city_options)
+band_options = ["Night (00:00–03:59)", "Day"]
+bands = st.sidebar.multiselect("Hour band", band_options, default=band_options)
+week_values = sorted(df["week"].dropna().unique().tolist())
+if week_values:
+    week_range = st.sidebar.slider(
+        "Week range",
+        min_value=int(min(week_values)),
+        max_value=int(max(week_values)),
+        value=(int(min(week_values)), int(max(week_values))),
+    )
+else:
+    week_range = (0, 0)
+group_options = ["All"] + sorted(
+    df["experiment_group"].dropna().astype(str).unique().tolist()
+)
+group = st.sidebar.selectbox("Experiment group", group_options)
+
+x = df[
+    df["hour_band"].isin(bands)
+    & df["week"].between(week_range[0], week_range[1])
+].copy()
+if city != "All":
+    x = x[x["city_clean"] == city]
+if group != "All":
+    x = x[x["experiment_group"] == group]
+
+# Variable contribution is shown for the currently filtered order set.
+# Fully-loaded night contribution, including zero-order store-nights, is
+# shown separately in the precomputed city/hour-band economics table.
+x["net_revenue"] = 0.22 * (x["gmv"] - x["discount"]) + x["delivery_fee"]
+rider = read_csv_required("cost_rider_by_hour.csv")
+x = x.merge(rider, on="hour", how="left")
+x["variable_cm"] = (
+    x["net_revenue"] - x["rider_cost_per_order"].fillna(0) - 7
+)
+
+night_x = x[x["night"]]
+night_customer_orders = night_x.groupby("customer_id").size()
+repeat_rate = (
+    100 * night_customer_orders.ge(2).mean()
+    if len(night_customer_orders)
+    else 0.0
+)
+on_time_pct = (
+    100 * (x["delivered_minutes"] <= x["promised_minutes"]).mean()
+    if len(x)
+    else 0.0
+)
+cm_per_order = x["variable_cm"].mean() if len(x) else 0.0
+
+c1, c2, c3, c4, c5, c6 = st.columns(6)
+c1.metric("Delivered orders", f"{len(x):,}")
+c2.metric("GMV", f"INR {x['gmv'].sum():,.0f}")
+c3.metric("AOV", f"INR {x['gmv'].mean():,.2f}" if len(x) else "—")
+c4.metric("Variable CM / order", f"INR {cm_per_order:,.2f}" if len(x) else "—")
+c5.metric("On-time", f"{on_time_pct:.1f}%")
+c6.metric("Night repeat rate", f"{repeat_rate:.1f}%")
+
+st.caption(
+    "The headline contribution metric is variable contribution. "
+    "The table below contains fully loaded night contribution, including "
+    "night-store costs for store-nights with zero orders."
+)
+
+left, right = st.columns(2)
 with left:
- st.subheader('Orders and GMV by week')
- weekly=x.groupby('week',as_index=False).agg(orders=('order_id','count'),gmv=('gmv','sum'))
- if len(weekly): st.plotly_chart(px.bar(weekly,x='week',y='orders',hover_data=['gmv']),use_container_width=True)
+    st.subheader("Orders and GMV by week")
+    if len(x):
+        weekly = (
+            x.groupby("week", as_index=False)
+            .agg(orders=("order_id", "count"), gmv=("gmv", "sum"))
+        )
+        st.plotly_chart(
+            px.bar(weekly, x="week", y="orders", hover_data=["gmv"]),
+            use_container_width=True,
+        )
+    else:
+        st.info("No orders match the selected filters.")
+
 with right:
- st.subheader('Orders by hour')
- hourly=x.groupby('hour',as_index=False).agg(orders=('order_id','count'),gmv=('gmv','sum'))
- if len(hourly): st.plotly_chart(px.bar(hourly,x='hour',y='orders',hover_data=['gmv']),use_container_width=True)
-st.subheader('Unit economics by city and hour band')
-show=cm.copy()
-if city!='All': show=show[show.city==city]
-st.dataframe(show,use_container_width=True,hide_index=True)
-st.subheader('Experiment group readout')
-ex=pd.read_csv(D/'experiment_summary.csv')
-st.dataframe(ex,use_container_width=True,hide_index=True)
-weekly_exp=pd.read_csv(D/'weekly_experiment.csv')
-st.plotly_chart(px.line(weekly_exp,x='week',y=['free_delivery_per_user','control_per_user'],markers=True,title='Night orders per assigned user by week'),use_container_width=True)
-st.subheader('Order drill-down')
-cols=['order_id','customer_id','city_clean','ts_ist','hour','hour_band','gmv','discount','delivery_fee','promised_minutes','delivered_minutes','experiment_group']
-st.dataframe(x[cols].sort_values('ts_ist',ascending=False),use_container_width=True,hide_index=True)
+    st.subheader("Orders by hour")
+    if len(x):
+        hourly = (
+            x.groupby("hour", as_index=False)
+            .agg(orders=("order_id", "count"), gmv=("gmv", "sum"))
+        )
+        st.plotly_chart(
+            px.bar(hourly, x="hour", y="orders", hover_data=["gmv"]),
+            use_container_width=True,
+        )
+
+st.subheader("Unit economics by city and hour band")
+show = cm.copy()
+if city != "All":
+    show = show[show["city"] == city]
+st.dataframe(show, use_container_width=True, hide_index=True)
+
+st.subheader("Experiment group readout")
+st.dataframe(experiment_summary, use_container_width=True, hide_index=True)
+
+st.subheader("Night orders per assigned user by week")
+# The supplied CSV uses free_per_user (not free_delivery_per_user).
+required_week_cols = {"week", "free_per_user", "control_per_user"}
+if required_week_cols.issubset(weekly_exp.columns):
+    weekly_plot = weekly_exp.rename(
+        columns={
+            "free_per_user": "Free delivery",
+            "control_per_user": "Control",
+        }
+    )
+    st.plotly_chart(
+        px.line(
+            weekly_plot,
+            x="week",
+            y=["Free delivery", "Control"],
+            markers=True,
+        ),
+        use_container_width=True,
+    )
+else:
+    st.error(
+        "weekly_experiment.csv must contain: "
+        "week, free_per_user, control_per_user."
+    )
+    st.dataframe(weekly_exp, use_container_width=True, hide_index=True)
+
+st.subheader("Order drill-down")
+drill_cols = [
+    "order_id",
+    "customer_id",
+    "city_clean",
+    "ts_ist",
+    "hour",
+    "hour_band",
+    "gmv",
+    "discount",
+    "delivery_fee",
+    "promised_minutes",
+    "delivered_minutes",
+    "experiment_group",
+]
+available_cols = [col for col in drill_cols if col in x.columns]
+st.dataframe(
+    x[available_cols].sort_values("ts_ist", ascending=False),
+    use_container_width=True,
+    hide_index=True,
+)
